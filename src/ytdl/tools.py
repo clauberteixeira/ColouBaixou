@@ -4,6 +4,7 @@ import logging
 import os
 import shutil
 import subprocess
+import urllib.request
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,8 +12,11 @@ from typing import Callable
 
 from ytdl.net import urlopen
 from ytdl.paths import app_data_dir, resource_dir
+from ytdl.updater import parse_version
 
-YTDLP_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+YTDLP_LATEST = "https://github.com/yt-dlp/yt-dlp/releases/latest"
+YTDLP_ZIP_URL = "https://github.com/yt-dlp/yt-dlp/releases/download/{}/yt-dlp_win.zip"
+DIR_PREFIX = "ytdlp-"  # bin/ytdlp-2026.12.12/yt-dlp.exe
 DENO_URL = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
 log = logging.getLogger("ytdl")
 NO_WINDOW = subprocess.CREATE_NO_WINDOW
@@ -62,23 +66,79 @@ def _urlretrieve(url: str, dest: Path) -> None:
         shutil.copyfileobj(resp, out)
 
 
+def _ytdlp_dirs(bin_dir: Path) -> list[Path]:
+    """Pastas do yt-dlp já instaladas, da versão mais nova para a mais velha."""
+    dirs = [d for d in bin_dir.glob(DIR_PREFIX + "*") if (d / "yt-dlp.exe").exists()]
+    return sorted(dirs, key=lambda d: parse_version(d.name[len(DIR_PREFIX):]) or (0,), reverse=True)
+
+
 def ensure_ytdlp(bin_dir: Path, download: Callable[[str, Path], None] = _urlretrieve,
-                 bundled: Path | None = None) -> Path:
-    exe = bin_dir / "yt-dlp.exe"
-    if exe.exists():
-        return exe
+                 bundled: Path | None = None, latest: Callable[[], str] = lambda: latest_ytdlp_tag()) -> Path:
+    dirs = _ytdlp_dirs(bin_dir)
+    if dirs:
+        return dirs[0] / "yt-dlp.exe"
+    # versão antiga (arquivo único), já atualizada; a próxima atualização troca pela pasta
+    legacy = bin_dir / "yt-dlp.exe"
+    if legacy.exists():
+        return legacy
     # vai junto no instalador: abrir o programa pela primeira vez não depende da internet
     bundled = bundled or resource_dir() / "ytdlp" / "yt-dlp.exe"
     if bundled.exists():
         return bundled
+    return install_ytdlp(bin_dir, latest(), download)
+
+
+def install_ytdlp(bin_dir: Path, tag: str, download: Callable[[str, Path], None] = _urlretrieve) -> Path:
+    """Instala o yt-dlp em pasta (abre ~1 s mais rápido que o .exe único, que se descompacta a cada uso).
+
+    Cada versão fica na sua pasta: quem está baixando com a anterior não é atrapalhado.
+    """
+    final = bin_dir / f"{DIR_PREFIX}{tag}"
+    if (final / "yt-dlp.exe").exists():
+        return final / "yt-dlp.exe"
     bin_dir.mkdir(parents=True, exist_ok=True)
-    part = bin_dir / "yt-dlp.exe.part"
+    archive = bin_dir / "yt-dlp_win.zip.part"
+    part = bin_dir / f"{DIR_PREFIX}{tag}.part"
     try:
-        download(YTDLP_URL, part)
-        part.replace(exe)
+        download(YTDLP_ZIP_URL.format(tag), archive)
+        shutil.rmtree(part, ignore_errors=True)
+        with zipfile.ZipFile(archive) as z:
+            z.extractall(part)
+        if not (part / "yt-dlp.exe").exists():
+            raise RuntimeError("o pacote do yt-dlp veio sem o yt-dlp.exe")
+        shutil.rmtree(final, ignore_errors=True)  # resto de uma instalação interrompida
+        part.rename(final)
     finally:
-        part.unlink(missing_ok=True)
-    return exe
+        archive.unlink(missing_ok=True)
+        shutil.rmtree(part, ignore_errors=True)
+    return final / "yt-dlp.exe"
+
+
+def remove_old_ytdlp(bin_dir: Path, keep: Path) -> None:
+    """Apaga as versões que não são a atual, menos as que algum download ainda está usando."""
+    for old in [*bin_dir.glob(DIR_PREFIX + "*"), *bin_dir.glob("_apagar-*")]:
+        if old == keep or not old.is_dir():
+            continue
+        trash = old if old.name.startswith("_apagar-") else old.with_name("_apagar-" + old.name)
+        try:
+            if trash != old:
+                old.rename(trash)  # o Windows recusa renomear pasta com programa aberto dentro
+        except OSError:
+            continue
+        shutil.rmtree(trash, ignore_errors=True)
+    try:
+        (bin_dir / "yt-dlp.exe").unlink(missing_ok=True)
+    except OSError:
+        pass  # em uso agora; fica para a próxima
+
+
+def latest_ytdlp_tag(opener=urlopen) -> str:
+    """Versão estável mais nova, pelo redirecionamento do GitHub (sem o limite de consultas da API)."""
+    with opener(urllib.request.Request(YTDLP_LATEST, method="HEAD"), timeout=15) as resp:
+        tag = resp.geturl().rstrip("/").rsplit("/", 1)[-1]
+    if parse_version(tag) is None:
+        raise RuntimeError(f"versão do yt-dlp inesperada: {tag}")
+    return tag
 
 
 def ensure_deno(bin_dir: Path, download: Callable[[str, Path], None] = _urlretrieve) -> Path:
@@ -112,16 +172,29 @@ def ytdlp_version(ytdlp: Path) -> str:
     return run_quiet([ytdlp, "--version"], timeout=60).stdout.strip()
 
 
-def update_ytdlp(ytdlp: Path) -> str:
-    """Atualiza o yt-dlp.exe; levanta RuntimeError se não conseguir."""
-    result = run_quiet([ytdlp, "-U"], timeout=300)
-    if result.returncode != 0:
-        raise RuntimeError((result.stdout + result.stderr).strip())
-    return ytdlp_version(ytdlp)
+def update_ytdlp(current: Path, bin_dir: Path | None = None, latest: Callable[[], str] = lambda: latest_ytdlp_tag(),
+                 download: Callable[[str, Path], None] = _urlretrieve,
+                 version: Callable[[Path], str] = lambda exe: ytdlp_version(exe)) -> tuple[Path, str]:
+    """Deixa o yt-dlp na versão mais nova; devolve (yt-dlp.exe a usar daqui em diante, versão).
+
+    Levanta exceção se não conseguir (sem internet, GitHub fora do ar…).
+    """
+    bin_dir = bin_dir or app_data_dir() / "bin"
+    tag = latest()
+    installed = version(current)  # também "aquece" o yt-dlp: a primeira consulta sai mais rápida
+    in_folder = current.parent.name.startswith(DIR_PREFIX)
+    if in_folder or current.parent != bin_dir:  # na pasta nova ou a que veio com o programa
+        if (parse_version(installed) or (0,)) >= parse_version(tag):
+            return current, installed
+    exe = install_ytdlp(bin_dir, tag, download)
+    remove_old_ytdlp(bin_dir, keep=exe.parent)
+    return exe, tag
 
 
 def load_tools() -> Tools:
     ytdlp = ensure_ytdlp(app_data_dir() / "bin")
+    if ytdlp.parent.name.startswith(DIR_PREFIX):
+        remove_old_ytdlp(ytdlp.parent.parent, keep=ytdlp.parent)
     ffmpeg_dir = find_ffmpeg_dir()
     if ffmpeg_dir is None:
         raise RuntimeError("FFmpeg não encontrado.")

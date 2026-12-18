@@ -6,6 +6,7 @@ import os
 import queue
 import subprocess
 import threading
+import time
 import tkinter
 import webbrowser
 from dataclasses import replace
@@ -19,6 +20,7 @@ from PIL import Image
 from ytdl.about import APP_NAME, AUTHOR, AUTHOR_URL, REPO_URL, VERSION
 from ytdl.clip import Clip, clip_label
 from ytdl.config import Config, load_config, remember_playlist, remember_window, save_config
+from ytdl.description import save_description
 from ytdl.downloader import Job, cleanup_stale_temp, fetch_info, fetch_oembed
 from ytdl.errors import (BOT_BLOCK, INVALID_LINK, NO_NODE_WARNING, Cancelled, DownloadError, FriendlyError,
                          tools_error)
@@ -151,13 +153,19 @@ class App(ctk.CTk):
         self.title_label = ctk.CTkLabel(self.preview, text="", font=ctk.CTkFont(size=15, weight="bold"),
                                         anchor="w", justify="left", wraplength=480)
         self.title_label.grid(row=0, column=1, sticky="ew", padx=(0, 12), pady=(12, 0))
-        self.meta_label = ctk.CTkLabel(self.preview, text="", anchor="w", text_color=MUTED)
+        self.meta_label = ctk.CTkLabel(self.preview, text="", anchor="w", justify="left", text_color=MUTED,
+                                       wraplength=480)
         self.meta_label.grid(row=1, column=1, sticky="ew", padx=(0, 12))
         self.quality_menu = ctk.CTkOptionMenu(self.preview, values=[BEST], width=240)
         self.quality_menu.grid(row=2, column=1, sticky="w", padx=(0, 12), pady=(4, 4))
-        ctk.CTkButton(self.preview, text="✂ Baixar só um trecho…", width=240, fg_color=GRAY,
-                      text_color=("gray10", "gray90"), hover_color=GRAY_HOVER,
-                      command=self._open_trim).grid(row=3, column=1, sticky="w", padx=(0, 12), pady=(0, 12))
+        # no lugar do menu de qualidade enquanto a consulta completa não termina
+        self.loading_bar = ctk.CTkProgressBar(self.preview, mode="indeterminate", width=240)
+        self.loading_bar.grid(row=2, column=1, sticky="w", padx=(0, 12), pady=(14, 14))
+        self.loading_bar.grid_remove()
+        self.trim_btn = ctk.CTkButton(self.preview, text="✂ Baixar só um trecho…", width=240, fg_color=GRAY,
+                                      text_color=("gray10", "gray90"), hover_color=GRAY_HOVER,
+                                      command=self._open_trim)
+        self.trim_btn.grid(row=3, column=1, sticky="w", padx=(0, 12), pady=(0, 12))
         self.preview.grid_remove()
 
         buttons = ctk.CTkFrame(self, fg_color="transparent")
@@ -186,10 +194,14 @@ class App(ctk.CTk):
         header.grid_columnconfigure(0, weight=1)
         self.queue_title = ctk.CTkLabel(header, text="Fila", anchor="w", font=ctk.CTkFont(weight="bold"))
         self.queue_title.grid(row=0, column=0, sticky="w")
-        ctk.CTkLabel(header, text="Formato para os próximos:", text_color=MUTED).grid(row=0, column=1, padx=(0, 6))
+        self.desc_check = ctk.CTkCheckBox(header, text="Salvar descrição (.txt)", command=self._on_save_description)
+        if self.settings.save_description:
+            self.desc_check.select()
+        self.desc_check.grid(row=0, column=1, padx=(0, 16))
+        ctk.CTkLabel(header, text="Formato para os próximos:", text_color=MUTED).grid(row=0, column=2, padx=(0, 6))
         self.kind_switch = ctk.CTkSegmentedButton(header, values=["MP4", "MP3"], command=self._on_default_kind)
         self.kind_switch.set(KIND_LABEL[self.default_kind])
-        self.kind_switch.grid(row=0, column=2)
+        self.kind_switch.grid(row=0, column=3)
 
         self.queue_view = QueueView(self, on_toggle=self._on_toggle, on_kind=self._on_item_kind,
                                     on_remove=self._on_remove, on_open=self._on_open_item,
@@ -235,6 +247,7 @@ class App(ctk.CTk):
         self.folder_label.configure(wraplength=width)
         self.status_label.configure(wraplength=width)
         self.title_label.configure(wraplength=width - THUMB_SIZE[0] - 3 * 12)
+        self.meta_label.configure(wraplength=width - THUMB_SIZE[0] - 3 * 12)
 
     def _clear_status(self) -> None:
         self._status("" if self.tools.js_runtime else NO_NODE_WARNING)
@@ -295,9 +308,16 @@ class App(ctk.CTk):
 
     def _silent_update(self) -> None:
         try:
-            update_ytdlp(self.tools.ytdlp)
+            exe, _ = update_ytdlp(self.tools.ytdlp)
+            self.events.put(("engine", exe))
         except Exception:
             log.info("atualização automática não foi possível agora")
+
+    def _on_engine(self, exe: Path) -> None:
+        """Motor novo em outra pasta: vale para as próximas consultas e downloads."""
+        if self.tools and exe != self.tools.ytdlp:
+            log.info("motor de download agora em %s", exe)
+            self.tools = replace(self.tools, ytdlp=exe)
 
     def _update_engine(self) -> None:
         if not self.tools:
@@ -307,13 +327,15 @@ class App(ctk.CTk):
 
         def work():
             try:
-                self.events.put(("updated", update_ytdlp(self.tools.ytdlp)))
+                self.events.put(("updated", update_ytdlp(self.tools.ytdlp)))  # (exe, versão)
             except Exception:
                 self.events.put(("update_failed", None))
 
         self._background(work)
 
-    def _on_updated(self, version: str) -> None:
+    def _on_updated(self, payload: tuple[Path, str]) -> None:
+        exe, version = payload
+        self._on_engine(exe)
         self._status(f"Motor de download atualizado ({version}). Tente de novo.")
 
     def _on_update_failed(self, _) -> None:
@@ -451,22 +473,50 @@ class App(ctk.CTk):
         self._preview_token += 1
         self.info = self.url = None
         self.preview.grid_remove()
+        self._set_loading(False)
         self._set_buttons(False)
+
+    def _set_loading(self, on: bool) -> None:
+        """Cartão já visível, mas qualidades ainda chegando: barra animada no lugar do menu."""
+        if on:
+            self.quality_menu.grid_remove()
+            self.loading_bar.grid()
+            self.loading_bar.start()
+        else:
+            self.loading_bar.stop()
+            self.loading_bar.grid_remove()
+            self.quality_menu.grid()
+        self.trim_btn.configure(state="disabled" if on else "normal")
 
     def _load_preview(self, url: str) -> None:
         self._clear_preview()
         self.url = url
         token = self._preview_token
+        video_id = extract_video_id(url)
         self._show_update_button(False)
-        self._status("Carregando informações do vídeo…")
+        self._clear_status()
+        # mostra o cartão na hora: em PC mais simples a consulta completa leva dezenas de segundos
+        self.title_label.configure(text="Carregando informações do vídeo…")
+        self._show_thumb(None)
+        self._set_loading(True)
+        self.preview.grid()
+        self._tick_loading(token, time.monotonic())
+
+        def basic():
+            # consulta leve (título + miniatura), bem mais rápida que a do yt-dlp
+            image = _download_image(thumb_url(video_id), THUMB_SIZE)
+            try:
+                names = fetch_oembed(video_id)
+            except DownloadError:
+                names = None  # a consulta completa explica o erro
+            self.events.put(("preview_basic", (token, names, image)))
 
         def work():
             try:
                 info = fetch_info(self.tools, url,
                                   on_wait=lambda s: self.events.put(("preview_wait", (token, s))),
                                   cancelled=lambda: token != self._preview_token)  # colou outro link
-                image = _download_image(info.thumbnail_url, THUMB_SIZE)
-                self.events.put(("preview", (token, info, image)))
+                self.events.put(("preview", (token, info)))
             except Cancelled:
                 pass
             except DownloadError as exc:
@@ -476,7 +526,28 @@ class App(ctk.CTk):
                 self.events.put(("preview_failed", (token, FriendlyError(
                     "Não foi possível carregar este vídeo. Tente atualizar o programa.", True))))
 
+        self._background(basic)
         self._background(work)
+
+    def _tick_loading(self, token: int, started: float) -> None:
+        """Contador de segundos no cartão: mostra que o programa não travou."""
+        if token != self._preview_token or self.info or not self.url:
+            return
+        self.meta_label.configure(text=loading_text(int(time.monotonic() - started)))
+        self.after(1000, self._tick_loading, token, started)
+
+    def _show_thumb(self, image: Image.Image | None) -> None:
+        self._thumb = ctk.CTkImage(light_image=image, dark_image=image, size=THUMB_SIZE) if image else None
+        self.thumb_label.configure(image=self._thumb)
+
+    def _on_preview_basic(self, payload) -> None:
+        token, names, image = payload
+        if token != self._preview_token:
+            return
+        if image:
+            self._show_thumb(image)
+        if names and not self.info:
+            self.title_label.configure(text=names[0])
 
     def _on_preview_wait(self, payload) -> None:
         token, seconds = payload
@@ -484,7 +555,7 @@ class App(ctk.CTk):
             self._status(f"Aguardando {seconds} s para consultar o YouTube (evita o bloqueio por excesso de pedidos)…")
 
     def _on_preview(self, payload) -> None:
-        token, info, image = payload
+        token, info = payload
         if token != self._preview_token:
             return
         self.info = info
@@ -495,13 +566,7 @@ class App(ctk.CTk):
         self.quality_menu.set(labels[0])
         self.title_label.configure(text=info.title)
         self.meta_label.configure(text=f"{info.channel} · {format_duration(info.duration)} · até {top}")
-        if image:
-            self._thumb = ctk.CTkImage(light_image=image, dark_image=image, size=THUMB_SIZE)
-            self.thumb_label.configure(image=self._thumb)
-        else:
-            self._thumb = None
-            self.thumb_label.configure(image=None)
-        self.preview.grid()
+        self._set_loading(False)
         self._set_buttons(True)
         self._clear_status()
 
@@ -510,6 +575,8 @@ class App(ctk.CTk):
         if token != self._preview_token:
             return
         self.url = None
+        self.preview.grid_remove()
+        self._set_loading(False)
         self._status(friendly.message, True)
         self._show_update_button(friendly.suggest_update)
 
@@ -587,6 +654,10 @@ class App(ctk.CTk):
 
     def _on_default_kind(self, label: str) -> None:
         self._remember_kind("audio" if label == "MP3" else "video")
+
+    def _on_save_description(self) -> None:
+        self.settings = replace(self.settings, save_description=bool(self.desc_check.get()))
+        self._save_settings()
 
     def _remember_kind(self, kind: Kind) -> None:
         """O último formato escolhido ou usado já vem marcado da próxima vez."""
@@ -680,6 +751,7 @@ class App(ctk.CTk):
         base = self.settings.base_dir  # a pasta vale a partir do início de cada item
         job = Job(self.tools, app_data_dir() / "tmp", lambda p: self.events.put(("q_progress", (item_id, p))))
         tools, fast, history = self.tools, self.fast, self.history
+        with_description = self.settings.save_description  # vale o que estava marcado no início do item
 
         def work(info=info):
             url = canonical_url(video_id)
@@ -697,6 +769,8 @@ class App(ctk.CTk):
                     path = job.run_video(url, info, plan_video(info, res, fast=fast), base, clip)
                 else:
                     path = job.run_audio(url, info, base, clip)
+                if with_description:
+                    save_description(path, info)
                 self.events.put(("q_done", (item_id, path)))
             except Cancelled:
                 self.events.put(("q_cancelled", item_id))
@@ -910,6 +984,16 @@ def drain_events(q: queue.Queue, handle) -> None:
             handle(kind, payload)
         except Exception:
             log.exception("erro ao tratar o evento %s", kind)
+
+
+def loading_text(seconds: int) -> str:
+    """Linha do cartão enquanto as qualidades chegam; o contador só aparece se demorar."""
+    text = "Buscando as qualidades disponíveis…"
+    if seconds >= 3:
+        text += f" {seconds} s"
+    if seconds >= 15:
+        text += " · em PCs mais simples pode levar até 1 minuto"
+    return text
 
 
 def _download_image(url: str | None, size: tuple[int, int]) -> Image.Image | None:

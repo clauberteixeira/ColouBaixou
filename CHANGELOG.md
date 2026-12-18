@@ -1,5 +1,11 @@
 # Novidades
 
+## 1.8.0 (18/12/2026)
+
+- **Salvar descrição (.txt):** marque a caixinha ao lado de *Formato para os próximos* e cada download ganha um arquivo de texto com o mesmo nome, na mesma pasta do canal, com título, canal, data, duração, link e a descrição completa. Abre no Bloco de Notas. A escolha fica gravada.
+- **Carregamento visível:** ao colar um link, a miniatura e o título aparecem na hora, com uma barra animada e um contador de segundos enquanto o programa busca as qualidades. Em computadores mais simples, o programa não parece mais travado.
+- **Mais rápido:** o motor de download agora fica instalado em pasta e abre cerca de 1 segundo mais rápido em cada consulta e em cada download. Em computadores mais lentos e com antivírus, a diferença é maior. A troca acontece sozinha na primeira vez que o programa abre.
+
 ## 1.7.1 (12/11/2026)
 
 - **Login com a conta Google mais fácil:** o botão **Instalar o Firefox** instala sozinho (em português, sem pedir administrador) e já abre o login do Google. Quando a conta aparece, a opção liga sozinha, sem precisar clicar em Verificar.

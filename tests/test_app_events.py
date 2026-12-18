@@ -1,6 +1,6 @@
 import queue
 
-from ytdl.app import drain_events
+from ytdl.app import drain_events, loading_text
 from ytdl.windowing import center_geometry
 
 
@@ -66,3 +66,10 @@ def test_events_arriving_during_the_drain_wait_for_the_next_round():
 
     drain_events(q, handle)
     assert handled == [0] and q.qsize() == 1
+
+
+def test_loading_text_counts_seconds_only_when_slow():
+    assert loading_text(1) == "Buscando as qualidades disponíveis…"
+    assert loading_text(7).endswith(" 7 s")
+    assert "pode levar até 1 minuto" not in loading_text(14)
+    assert "pode levar até 1 minuto" in loading_text(15)
