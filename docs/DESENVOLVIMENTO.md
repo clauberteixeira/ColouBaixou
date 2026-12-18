@@ -5,7 +5,7 @@
 ## Como funciona
 
 - **Interface:** Python 3.12 + [CustomTkinter](https://github.com/TomSchimansky/CustomTkinter). As listas grandes (fila e playlist) usam `ttk.Treeview`, que aguenta milhares de linhas.
-- **Download:** [yt-dlp](https://github.com/yt-dlp/yt-dlp) standalone (`yt-dlp.exe`), chamado como subprocesso. Ele é baixado para `%LOCALAPPDATA%\YoutubeForDownload\bin` e se atualiza com `-U`.
+- **Download:** [yt-dlp](https://github.com/yt-dlp/yt-dlp) em pasta (`yt-dlp_win.zip`: `yt-dlp.exe` + `_internal`), chamado como subprocesso. A versão em pasta abre ~1 s mais rápido que o `.exe` único, que se descompacta a cada uso. Cada versão fica em `%LOCALAPPDATA%\YoutubeForDownload\bin\ytdlp-<versão>`; a atualização instala a nova em outra pasta (o `-U` não funciona nessa versão), e as antigas são apagadas quando nenhum download as usa.
 - **Runtime JavaScript do yt-dlp:** usa o Node.js se existir. Se não, baixa o [Deno](https://deno.com) na primeira execução.
 - **Conversão:** [FFmpeg](https://ffmpeg.org) "essentials" (Gyan), embutido no programa.
   - O programa detecta o codificador por hardware nesta ordem: NVENC → Quick Sync → AMF → x264.
